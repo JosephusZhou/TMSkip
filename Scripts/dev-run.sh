@@ -2,8 +2,8 @@
 # 开发调试循环：构建 Debug → 退出旧实例 → 启动新构建产物
 #
 # 用法：
-#   Scripts/devRun.sh              # 构建 + 重启应用
-#   Scripts/devRun.sh --no-build   # 跳过构建，直接重启现有 Debug 产物
+#   Scripts/dev-run.sh              # 构建 + 重启应用
+#   Scripts/dev-run.sh --no-build   # 跳过构建，直接重启现有 Debug 产物
 #
 # 说明：
 # - 产物路径由 xcodebuild -showBuildSettings 解析，不写死 DerivedData 目录名。

@@ -9,7 +9,7 @@ struct MenuBarLabelView: View {
                 Image(systemName: "arrow.triangle.2.circlepath")
             } else {
                 // 模板图由系统按菜单栏实际明暗自动着色（浅色黑、深色白），
-                // 无需额外准备 dark 变体；资源来自 design/icons。
+                // 无需额外准备 dark 变体；资源来自 docs/design/icons。
                 Image("MenuBarIcon")
                     .renderingMode(.template)
                     .accessibilityLabel("TMSkip")
@@ -25,34 +25,6 @@ struct MenuBarLabelView: View {
         // 菜单栏图标着色完全交给系统（模板图自动跟随菜单栏实际明暗），
         // 不设置任何 colorScheme/appearance：任何强制值都会覆盖系统对
         // 图标的自动着色，导致图标与应用/系统状态不一致。
-        .background(HostWindowDiagnostics())
-    }
-}
-
-/// 诊断（DEBUG 构建）：记录菜单栏图标宿主窗口的身份与外观，写入
-/// /tmp/tmskip_windows_diag.txt，用于定位图标着色来源。
-private struct HostWindowDiagnostics: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSView {
-        let v = DiagnosticView()
-        return v
-    }
-    func updateNSView(_ nsView: NSView, context: Context) {}
-
-    private final class DiagnosticView: NSView {
-        override func viewDidMoveToWindow() {
-            super.viewDidMoveToWindow()
-            Self.dumpHostWindow(from: self)
-        }
-        private static func dumpHostWindow(from v: NSView) {
-            guard let w = v.window else { return }
-            let line = "LABEL_HOST: inAppWindows=\(NSApp.windows.contains(w)) title=\(w.title) style=\(w.styleMask.rawValue) level=\(w.level.rawValue) frame=\(w.frame) visible=\(w.isVisible) appearance=\(w.appearance?.name.rawValue ?? "nil") effective=\(w.effectiveAppearance.name.rawValue)"
-            if var text = try? String(contentsOfFile: "/tmp/tmskip_windows_diag.txt", encoding: .utf8) {
-                text += line + "\n"
-                try? text.write(toFile: "/tmp/tmskip_windows_diag.txt", atomically: true, encoding: .utf8)
-            } else {
-                try? (line + "\n").write(toFile: "/tmp/tmskip_windows_diag.txt", atomically: true, encoding: .utf8)
-            }
-        }
     }
 }
 

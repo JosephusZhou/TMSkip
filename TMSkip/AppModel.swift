@@ -178,9 +178,6 @@ final class AppModel: ObservableObject {
     /// **跳过菜单栏图标宿主窗口**（无边框、状态栏级）：它的外观必须保持
     /// 跟随系统，一旦被写成应用模式，浅色模式下图标就会被着成黑色。
     func applyUIMode() {
-        #if DEBUG
-        dumpWindowDiagnostics()
-        #endif
         let windowAppearance = settings.uiMode.resolvedAppearance
         for window in NSApp.windows where window.appearance?.name != windowAppearance.name {
             let isStatusItemHost = window.styleMask.contains(.borderless)
@@ -188,15 +185,6 @@ final class AppModel: ObservableObject {
             if isStatusItemHost { continue }
             window.appearance = windowAppearance
         }
-    }
-
-    /// 临时诊断（DEBUG 构建）：把窗口外观信息写到 /tmp，用于定位菜单栏图标宿主窗口。
-    private func dumpWindowDiagnostics() {
-        let lines = NSApp.windows.map { w -> String in
-            "title=\(w.title) style=\(w.styleMask.rawValue) level=\(w.level.rawValue) frame=\(w.frame) visible=\(w.isVisible) appearance=\(w.appearance?.name.rawValue ?? "nil") effective=\(w.effectiveAppearance.name.rawValue)"
-        }
-        let text = "systemIsDark=\(UIMode.systemIsDark()) uiMode=\(settings.uiMode) appEffective=\(NSApp.effectiveAppearance.name.rawValue)\n" + lines.joined(separator: "\n") + "\n"
-        try? text.write(toFile: "/tmp/tmskip_windows_diag.txt", atomically: true, encoding: .utf8)
     }
 
     private func syncLoginItem(notifyOnError: Bool) {
