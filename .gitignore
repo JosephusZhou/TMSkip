@@ -32,3 +32,10 @@ Config/*.backup
 
 # 发布产物
 dist/
+
+#AI
+openspec/
+.codegraph/
+AGENTS.md
+CLAUDE.md
+docs/
