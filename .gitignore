@@ -38,4 +38,5 @@ openspec/
 .codegraph/
 AGENTS.md
 CLAUDE.md
-docs/
+docs/*
+!docs/design/
