@@ -89,6 +89,162 @@ final class AutoScanCoordinatorTests: XCTestCase {
         )
     }
 
+    // MARK: Daily fixed-time schedule (每天定点与补扫)
+
+    private var fixedCalendar: Calendar {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 8 * 3600)!
+        return cal
+    }
+
+    private func makeDate(_ year: Int, _ month: Int, _ day: Int, _ hour: Int, _ minute: Int, _ second: Int = 0) -> Date {
+        var comps = DateComponents()
+        comps.year = year
+        comps.month = month
+        comps.day = day
+        comps.hour = hour
+        comps.minute = minute
+        comps.second = second
+        return fixedCalendar.date(from: comps)!
+    }
+
+    func testDailyNextDateBeforeTargetSchedulesToday() {
+        let cal = fixedCalendar
+        let now = makeDate(2026, 12, 1, 8, 30)
+        let yesterday = makeDate(2026, 11, 30, 9, 0)
+
+        let next = AutoScanLogic.nextDailyScanDate(
+            now: now,
+            lastScanAt: yesterday,
+            hour: 9,
+            minute: 0,
+            allowCatchUp: true,
+            calendar: cal
+        )
+        XCTAssertEqual(next, makeDate(2026, 12, 1, 9, 0))
+        XCTAssertFalse(AutoScanLogic.isDailyScanDue(now: now, lastScanAt: yesterday, hour: 9, minute: 0, calendar: cal))
+    }
+
+    func testDailyMissedTargetCatchesUpOnLaunchOrWake() {
+        let cal = fixedCalendar
+        let now = makeDate(2026, 12, 1, 11, 30)
+        let yesterdayScan = makeDate(2026, 11, 30, 9, 5)
+
+        XCTAssertTrue(AutoScanLogic.isDailyScanDue(now: now, lastScanAt: yesterdayScan, hour: 9, minute: 0, calendar: cal))
+        XCTAssertTrue(AutoScanLogic.isDailyScanDue(now: now, lastScanAt: nil, hour: 9, minute: 0, calendar: cal))
+        XCTAssertEqual(
+            AutoScanLogic.secondsUntilDailyDeadline(
+                now: now,
+                lastScanAt: yesterdayScan,
+                hour: 9,
+                minute: 0,
+                allowCatchUp: true,
+                calendar: cal
+            ),
+            0
+        )
+    }
+
+    func testDailyAlreadyScannedTodaySchedulesTomorrow() {
+        let cal = fixedCalendar
+        let now = makeDate(2026, 12, 1, 11, 30)
+        let todayScan = makeDate(2026, 12, 1, 9, 2)
+
+        XCTAssertFalse(AutoScanLogic.isDailyScanDue(now: now, lastScanAt: todayScan, hour: 9, minute: 0, calendar: cal))
+        let next = AutoScanLogic.nextDailyScanDate(
+            now: now,
+            lastScanAt: todayScan,
+            hour: 9,
+            minute: 0,
+            allowCatchUp: true,
+            calendar: cal
+        )
+        XCTAssertEqual(next, makeDate(2026, 12, 2, 9, 0))
+    }
+
+    func testDailySettingsChangeToPastTimeDoesNotCatchUpImmediately() {
+        let cal = fixedCalendar
+        let now = makeDate(2026, 12, 1, 16, 15)
+        let yesterdayScan = makeDate(2026, 11, 30, 16, 0)
+
+        let next = AutoScanLogic.nextDailyScanDate(
+            now: now,
+            lastScanAt: yesterdayScan,
+            hour: 9,
+            minute: 0,
+            allowCatchUp: false,
+            calendar: cal
+        )
+        XCTAssertEqual(next, makeDate(2026, 12, 2, 9, 0))
+    }
+
+    func testDailyTriggerDecouplesScheduledTimeFromFSEvents24hThrottle() {
+        let cal = fixedCalendar
+        let yesterdayAfternoon = makeDate(2026, 11, 30, 16, 0)
+        let todayTargetTime = makeDate(2026, 12, 1, 9, 0)
+
+        // 距离昨天 16:00 仅 17 小时，FSEvents 仍被 24 小时节流拦住，但每天 09:00 定时点应允许触发。
+        XCTAssertFalse(
+            AutoScanLogic.allowsTrigger(
+                .fsEvents,
+                now: todayTargetTime,
+                lastScanAt: yesterdayAfternoon,
+                scanInterval: .daily,
+                dailyHour: 9,
+                dailyMinute: 0,
+                minRescanInterval: 300,
+                calendar: cal
+            )
+        )
+        XCTAssertTrue(
+            AutoScanLogic.allowsTrigger(
+                .interval,
+                now: todayTargetTime,
+                lastScanAt: yesterdayAfternoon,
+                scanInterval: .daily,
+                dailyHour: 9,
+                dailyMinute: 0,
+                minRescanInterval: 300,
+                calendar: cal
+            )
+        )
+
+        // 若 2 分钟前刚扫描过，仍受 5 分钟硬底线限制。
+        let twoMinutesLater = makeDate(2026, 12, 1, 9, 2)
+        let recentBeforeTarget = makeDate(2026, 12, 1, 8, 59)
+        XCTAssertFalse(
+            AutoScanLogic.allowsTrigger(
+                .interval,
+                now: twoMinutesLater,
+                lastScanAt: recentBeforeTarget,
+                scanInterval: .daily,
+                dailyHour: 9,
+                dailyMinute: 0,
+                minRescanInterval: 300,
+                calendar: cal
+            )
+        )
+    }
+
+    func testMergeDeferredTriggerPreservesFSEventsAndPromotesScheduled() {
+        XCTAssertEqual(
+            AutoScanLogic.mergeDeferredTrigger(existing: nil, incoming: .fsEvents),
+            .fsEvents
+        )
+        XCTAssertEqual(
+            AutoScanLogic.mergeDeferredTrigger(existing: .fsEvents, incoming: .fsEvents),
+            .fsEvents
+        )
+        XCTAssertEqual(
+            AutoScanLogic.mergeDeferredTrigger(existing: .fsEvents, incoming: .interval),
+            .interval
+        )
+        XCTAssertEqual(
+            AutoScanLogic.mergeDeferredTrigger(existing: .startup, incoming: .fsEvents),
+            .startup
+        )
+    }
+
     // MARK: Pending queue merge de-dup (队列合并去重)
 
     private func candidate(_ path: String) -> ScanCandidate {

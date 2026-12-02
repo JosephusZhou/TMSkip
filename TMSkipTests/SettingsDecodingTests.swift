@@ -30,6 +30,8 @@ final class SettingsDecodingTests: XCTestCase {
         XCTAssertEqual(settings.applyPolicy, .notifyConfirm)
         XCTAssertTrue(settings.autoRuleSync, "新字段缺省时应为默认 true")
         XCTAssertNil(settings.lastAutoScanAt)
+        XCTAssertEqual(settings.dailyScanHour, 9, "缺省每日小时应为 09")
+        XCTAssertEqual(settings.dailyScanMinute, 0, "缺省每日分钟应为 00")
         XCTAssertEqual(settings.uiMode, .system, "缺省 uiMode 应为跟随系统")
         // Missing rule package falls back to the non-empty bundled snapshot.
         XCTAssertFalse(settings.rulePackage.rules.isEmpty)
@@ -82,6 +84,8 @@ final class SettingsDecodingTests: XCTestCase {
         settings.autoRuleSync = false
         settings.lastAutoScanAt = Date(timeIntervalSince1970: 1_700_000_000)
         settings.scanInterval = .hours6
+        settings.dailyScanHour = 16
+        settings.dailyScanMinute = 45
         settings.uiMode = .dark
 
         let data = try encoder.encode(settings)
@@ -90,8 +94,32 @@ final class SettingsDecodingTests: XCTestCase {
         XCTAssertEqual(decoded, settings)
         XCTAssertFalse(decoded.autoRuleSync)
         XCTAssertEqual(decoded.scanInterval, .hours6)
+        XCTAssertEqual(decoded.dailyScanHour, 16)
+        XCTAssertEqual(decoded.dailyScanMinute, 45)
         XCTAssertEqual(decoded.lastAutoScanAt, Date(timeIntervalSince1970: 1_700_000_000))
         XCTAssertEqual(decoded.uiMode, .dark)
+    }
+
+    func testOutOfRangeDailyTimeFallsBackToDefault() throws {
+        let json = """
+        {
+          "dailyScanHour": 25,
+          "dailyScanMinute": -3,
+          "autoScanEnabled": false
+        }
+        """.data(using: .utf8)!
+
+        let settings = try decoder.decode(AppSettings.self, from: json)
+        XCTAssertEqual(settings.dailyScanHour, 9)
+        XCTAssertEqual(settings.dailyScanMinute, 0)
+        XCTAssertFalse(settings.autoScanEnabled)
+
+        var bad = AppSettings()
+        bad.dailyScanHour = -1
+        bad.dailyScanMinute = 60
+        let migrated = SettingsStore.migrate(bad)
+        XCTAssertEqual(migrated.dailyScanHour, 9)
+        XCTAssertEqual(migrated.dailyScanMinute, 0)
     }
 
     func testMissingCustomRulesDefaultsToEmpty() throws {

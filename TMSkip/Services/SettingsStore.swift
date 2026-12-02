@@ -23,7 +23,7 @@ final class SettingsStore: ObservableObject {
 
     /// Best-effort migration for older settings plus normalization of stored
     /// values, so every persisted copy already satisfies the invariants.
-    private static func migrate(_ settings: AppSettings) -> AppSettings {
+    nonisolated static func migrate(_ settings: AppSettings) -> AppSettings {
         var s = settings
         // Ensure at least home root exists for MVP.
         if s.roots.isEmpty {
@@ -36,6 +36,8 @@ final class SettingsStore: ObservableObject {
         // Repair skip paths (full-width tilde, stray whitespace, trailing
         // slashes) that could never match the paths the scanner walks.
         s.skipPaths = s.skipPaths.map { AppSettings.normalizeSkipPath($0) }
+        s.dailyScanHour = AppSettings.sanitizedDailyHour(s.dailyScanHour)
+        s.dailyScanMinute = AppSettings.sanitizedDailyMinute(s.dailyScanMinute)
         return s
     }
 

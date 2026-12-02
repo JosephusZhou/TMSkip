@@ -330,6 +330,9 @@ enum UIMode: String, CaseIterable, Identifiable, Codable {
 struct AppSettings: Codable, Equatable {
     var autoScanEnabled: Bool = true
     var scanInterval: ScanInterval = .minutes30
+    /// 每日固定扫描时刻（24 小时制），默认 09:00。
+    var dailyScanHour: Int = AppSettings.defaultDailyScanHour
+    var dailyScanMinute: Int = AppSettings.defaultDailyScanMinute
     var triggerMode: ScanTriggerMode = .intervalAndFSEvents
     var launchAtLogin: Bool = true
     var applyPolicy: ApplyPolicy = .notifyConfirm
@@ -361,6 +364,8 @@ struct AppSettings: Codable, Equatable {
     enum CodingKeys: String, CodingKey {
         case autoScanEnabled
         case scanInterval
+        case dailyScanHour
+        case dailyScanMinute
         case triggerMode
         case launchAtLogin
         case applyPolicy
@@ -378,6 +383,17 @@ struct AppSettings: Codable, Equatable {
         case autoRuleSync
         case uiMode
         case customRules
+    }
+
+    static let defaultDailyScanHour = 9
+    static let defaultDailyScanMinute = 0
+
+    static func sanitizedDailyHour(_ value: Int) -> Int {
+        (0...23).contains(value) ? value : defaultDailyScanHour
+    }
+
+    static func sanitizedDailyMinute(_ value: Int) -> Int {
+        (0...59).contains(value) ? value : defaultDailyScanMinute
     }
 
     static let defaultSkipPaths = [
@@ -434,6 +450,8 @@ extension AppSettings {
 
         autoScanEnabled = fallback(.autoScanEnabled, true)
         scanInterval = fallback(.scanInterval, ScanInterval.minutes30)
+        dailyScanHour = AppSettings.sanitizedDailyHour(fallback(.dailyScanHour, AppSettings.defaultDailyScanHour))
+        dailyScanMinute = AppSettings.sanitizedDailyMinute(fallback(.dailyScanMinute, AppSettings.defaultDailyScanMinute))
         triggerMode = fallback(.triggerMode, ScanTriggerMode.intervalAndFSEvents)
         launchAtLogin = fallback(.launchAtLogin, true)
         applyPolicy = fallback(.applyPolicy, ApplyPolicy.notifyConfirm)

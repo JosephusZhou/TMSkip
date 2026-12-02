@@ -1,3 +1,4 @@
+import AppKit
 import CoreServices
 import Foundation
 
@@ -42,6 +43,132 @@ enum AutoScanLogic {
     static func secondsUntilDeadline(now: Date, lastScanAt: Date?, interval: TimeInterval) -> TimeInterval {
         guard let lastScanAt else { return 0 }
         return max(0, interval - now.timeIntervalSince(lastScanAt))
+    }
+
+    /// 本地日历下 `referenceDate` 当天的 `HH:mm:00` 时刻。
+    static func dailyTargetDate(
+        onSameDayAs referenceDate: Date,
+        hour: Int,
+        minute: Int,
+        calendar: Calendar = .current
+    ) -> Date {
+        var components = calendar.dateComponents([.year, .month, .day], from: referenceDate)
+        components.hour = AppSettings.sanitizedDailyHour(hour)
+        components.minute = AppSettings.sanitizedDailyMinute(minute)
+        components.second = 0
+        return calendar.date(from: components) ?? referenceDate
+    }
+
+    /// 判断当日设定的 `HH:mm` 是否已到达且尚未在该时刻之后扫描过（用于启动/唤醒补扫及到点触发）。
+    static func isDailyScanDue(
+        now: Date,
+        lastScanAt: Date?,
+        hour: Int,
+        minute: Int,
+        calendar: Calendar = .current
+    ) -> Bool {
+        let todayTarget = dailyTargetDate(
+            onSameDayAs: now,
+            hour: hour,
+            minute: minute,
+            calendar: calendar
+        )
+        guard now >= todayTarget else { return false }
+        guard let lastScanAt else { return true }
+        return lastScanAt < todayTarget
+    }
+
+    /// 计算下一次「每天」定时触发时间；当 `allowCatchUp` 为 `true` 且当日时刻已错过时返回 `now`（需立即补扫）。
+    static func nextDailyScanDate(
+        now: Date,
+        lastScanAt: Date?,
+        hour: Int,
+        minute: Int,
+        allowCatchUp: Bool,
+        calendar: Calendar = .current
+    ) -> Date {
+        let todayTarget = dailyTargetDate(
+            onSameDayAs: now,
+            hour: hour,
+            minute: minute,
+            calendar: calendar
+        )
+        if now < todayTarget {
+            return todayTarget
+        }
+        if allowCatchUp, isDailyScanDue(now: now, lastScanAt: lastScanAt, hour: hour, minute: minute, calendar: calendar) {
+            return now
+        }
+        let todayStart = calendar.startOfDay(for: now)
+        let tomorrow = calendar.date(byAdding: .day, value: 1, to: todayStart) ?? now.addingTimeInterval(86_400)
+        return dailyTargetDate(onSameDayAs: tomorrow, hour: hour, minute: minute, calendar: calendar)
+    }
+
+    /// 距下一次「每天」定时触发的剩余秒数；`0` 表示需要立即补扫或已到点。
+    static func secondsUntilDailyDeadline(
+        now: Date,
+        lastScanAt: Date?,
+        hour: Int,
+        minute: Int,
+        allowCatchUp: Bool,
+        calendar: Calendar = .current
+    ) -> TimeInterval {
+        let next = nextDailyScanDate(
+            now: now,
+            lastScanAt: lastScanAt,
+            hour: hour,
+            minute: minute,
+            allowCatchUp: allowCatchUp,
+            calendar: calendar
+        )
+        return max(0, next.timeIntervalSince(now))
+    }
+
+    /// 统一触发门禁：
+    /// - 所有来源均受 5 分钟硬底线约束，防止连环扫描。
+    /// - 「每天」的定时/补扫以“当日 HH:mm 是否已到期且未扫”为准，不被 FSEvents 的 24 小时冷却推迟。
+    /// - 其余情况（含「每天」下的 FSEvents 触发）保持 `effectiveMinInterval` 节流。
+    static func allowsTrigger(
+        _ trigger: AutoScanCoordinator.Trigger,
+        now: Date,
+        lastScanAt: Date?,
+        scanInterval: ScanInterval,
+        dailyHour: Int,
+        dailyMinute: Int,
+        minRescanInterval: TimeInterval,
+        calendar: Calendar = .current
+    ) -> Bool {
+        guard allowsScan(now: now, lastScanAt: lastScanAt, minInterval: minRescanInterval) else {
+            return false
+        }
+        if scanInterval == .daily, trigger == .interval || trigger == .startup {
+            return isDailyScanDue(
+                now: now,
+                lastScanAt: lastScanAt,
+                hour: dailyHour,
+                minute: dailyMinute,
+                calendar: calendar
+            )
+        }
+        let interval = TimeInterval(scanInterval.rawValue) * 60
+        let effectiveMin = effectiveMinInterval(
+            minRescanInterval: minRescanInterval,
+            scanInterval: interval
+        )
+        return allowsScan(now: now, lastScanAt: lastScanAt, minInterval: effectiveMin)
+    }
+
+    /// 合并手动扫描期间被延后的自动触发源；定时/启动来源优先于 FSEvents，
+    /// 避免把纯 FSEvents 触发错当成定时补扫而绕过 24 小时冷却。
+    static func mergeDeferredTrigger(
+        existing: AutoScanCoordinator.Trigger?,
+        incoming: AutoScanCoordinator.Trigger
+    ) -> AutoScanCoordinator.Trigger {
+        guard let existing else { return incoming }
+        if existing == .fsEvents, incoming != .fsEvents {
+            return incoming
+        }
+        return existing
     }
 
     /// Merge fresh candidates into the pending queue, de-duplicating by path.
@@ -147,6 +274,11 @@ final class FSEventsWatcher: @unchecked Sendable {
 /// `scanPhase` state machine.
 @MainActor
 final class AutoScanCoordinator {
+    enum ReconfigureReason {
+        case lifecycleOrWake
+        case settingsChanged
+    }
+
     enum Trigger: Equatable {
         case startup
         case interval
@@ -158,12 +290,13 @@ final class AutoScanCoordinator {
 
     private var timerTask: Task<Void, Never>?
     private var scanTask: Task<Void, Never>?
+    nonisolated(unsafe) private var wakeObserver: NSObjectProtocol?
 
     /// Anchor for interval scheduling; persisted copy lives in AppSettings.
     private(set) var lastScanAt: Date?
     /// Set when an automatic trigger arrived while a manual scan was busy;
     /// one catch-up scan runs once the manual task finishes (PRD §6.2).
-    private var dirtyAfterManual = false
+    private var pendingTriggerAfterManual: Trigger?
     private var isScanning = false
 
     /// PRD §6.4.1: same wave of filesystem changes is coalesced.
@@ -178,12 +311,18 @@ final class AutoScanCoordinator {
         self.lastScanAt = model.settings.lastAutoScanAt
     }
 
+    deinit {
+        if let observer = wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+    }
+
     // MARK: Lifecycle (follows autoScanEnabled + triggerMode + FDA)
 
     /// (Re)build timer / stream from the current settings and FDA state.
     /// Safe to call on every relevant settings diff — it only restarts what
     /// actually needs restarting.
-    func reconfigure() {
+    func reconfigure(reason: ReconfigureReason = .lifecycleOrWake) {
         guard let model else { return }
         let settings = model.settings
         let active = settings.autoScanEnabled && model.fdaService.isGranted
@@ -191,11 +330,14 @@ final class AutoScanCoordinator {
         guard active else {
             stopTimer()
             watcher.stop()
+            removeWakeObserver()
             return
         }
 
+        ensureWakeObserver()
+
         if AutoScanLogic.usesTimer(settings.triggerMode) {
-            startTimer(intervalMinutes: settings.scanInterval.rawValue)
+            startTimer(settings: settings, reason: reason)
         } else {
             stopTimer()
         }
@@ -210,44 +352,93 @@ final class AutoScanCoordinator {
     func stop() {
         stopTimer()
         watcher.stop()
+        removeWakeObserver()
+    }
+
+    private func ensureWakeObserver() {
+        guard wakeObserver == nil else { return }
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.reconfigure(reason: .lifecycleOrWake)
+            }
+        }
+    }
+
+    private func removeWakeObserver() {
+        guard let observer = wakeObserver else { return }
+        NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        wakeObserver = nil
+    }
+
+    private enum TimerScheduleKey: Equatable {
+        case fixed(minutes: Int)
+        case daily(hour: Int, minute: Int)
     }
 
     private func stopTimer() {
         timerTask?.cancel()
         timerTask = nil
+        currentScheduleKey = nil
     }
 
-    private func startTimer(intervalMinutes: Int) {
-        let interval = TimeInterval(intervalMinutes) * 60
-        // Don't restart if an equivalent timer loop is already running with the
-        // same interval and nothing invalidated it.
-        if let timerTask, !timerTask.isCancelled, currentInterval == interval { return }
+    private func startTimer(settings: AppSettings, reason: ReconfigureReason) {
+        let scheduleKey: TimerScheduleKey = settings.scanInterval == .daily
+            ? .daily(hour: settings.dailyScanHour, minute: settings.dailyScanMinute)
+            : .fixed(minutes: settings.scanInterval.rawValue)
+
+        // 仅在配置未实质变化且非启动/唤醒重检时复用现有循环；
+        // 系统睡眠会挂起 Task.sleep，唤醒时必须强制重建循环以重新对齐真实时钟。
+        if reason == .settingsChanged,
+           let timerTask,
+           !timerTask.isCancelled,
+           currentScheduleKey == scheduleKey {
+            return
+        }
         stopTimer()
-        currentInterval = interval
+        currentScheduleKey = scheduleKey
 
         timerTask = Task { [weak self] in
             var isFirstIteration = true
             while !Task.isCancelled {
                 guard let self else { return }
                 let now = Date()
-                var delay = AutoScanLogic.secondsUntilDeadline(
-                    now: now,
-                    lastScanAt: self.lastScanAt,
-                    interval: interval
-                )
-                // First-iteration overdue / never-scanned launch catch-up:
+                let allowCatchUp = isFirstIteration ? (reason == .lifecycleOrWake) : true
+                var delay: TimeInterval
+                switch scheduleKey {
+                case .fixed(let minutes):
+                    delay = AutoScanLogic.secondsUntilDeadline(
+                        now: now,
+                        lastScanAt: self.lastScanAt,
+                        interval: TimeInterval(minutes) * 60
+                    )
+                case .daily(let hour, let minute):
+                    delay = AutoScanLogic.secondsUntilDailyDeadline(
+                        now: now,
+                        lastScanAt: self.lastScanAt,
+                        hour: hour,
+                        minute: minute,
+                        allowCatchUp: allowCatchUp
+                    )
+                }
+
+                // First-iteration overdue / never-scanned launch or wake catch-up:
                 // logged as a startup scan, not an interval deadline hit.
-                let isStartupCatchUp = isFirstIteration && delay <= 0
+                let isStartupCatchUp = isFirstIteration && allowCatchUp && delay <= 0
                 if isStartupCatchUp {
-                    // Never scanned / overdue: still give launch a brief grace.
+                    // Never scanned / overdue: still give launch/wake a brief grace.
                     delay = self.startupGrace
                 }
-                // 30s retry floor instead of 1s: when the scan is throttled or a
-                // manual scan holds the slot, the loop would otherwise busy-spin.
-                // The first iteration keeps its short (startupGrace) catch-up.
                 let firstRun = isFirstIteration
                 isFirstIteration = false
-                let wait = UInt64(max(firstRun ? 1 : 30, delay) * 1_000_000_000)
+                // 目标时刻在未来时加 50ms 裕量避免提前唤醒；已到期且被节流/阻塞时保持 30s 重试底线避免空转。
+                let sleepSeconds: TimeInterval = delay > 0
+                    ? delay + 0.05
+                    : (firstRun ? max(1, delay) : 30)
+                let wait = UInt64(sleepSeconds * 1_000_000_000)
                 try? await Task.sleep(nanoseconds: wait)
                 if Task.isCancelled { return }
                 self.requestScan(trigger: isStartupCatchUp ? .startup : .interval)
@@ -255,7 +446,7 @@ final class AutoScanCoordinator {
         }
     }
 
-    private var currentInterval: TimeInterval?
+    private var currentScheduleKey: TimerScheduleKey?
 
     private func startWatcher() {
         guard !watcher.isRunning else { return }
@@ -277,22 +468,22 @@ final class AutoScanCoordinator {
 
         // PRD §6.2 manual priority: never preempt a running manual scan/apply.
         if model.isManualScanBusy {
-            dirtyAfterManual = true
+            pendingTriggerAfterManual = AutoScanLogic.mergeDeferredTrigger(
+                existing: pendingTriggerAfterManual,
+                incoming: trigger
+            )
             return
         }
 
-        // The configured interval throttles *every* trigger source (timer,
-        // FSEvents, catch-up). Without it, FSEvents would bypass a "每天"
-        // interval and rescan every few minutes of file activity.
-        let interval = TimeInterval(settings.scanInterval.rawValue) * 60
-        let effectiveMin = AutoScanLogic.effectiveMinInterval(
-            minRescanInterval: minRescanInterval,
-            scanInterval: interval
-        )
-        guard AutoScanLogic.allowsScan(
+        // 「每天」定时的触发与 FSEvents 的 24 小时冷却在 AutoScanLogic.allowsTrigger 中区分处理。
+        guard AutoScanLogic.allowsTrigger(
+            trigger,
             now: Date(),
             lastScanAt: lastScanAt,
-            minInterval: effectiveMin
+            scanInterval: settings.scanInterval,
+            dailyHour: settings.dailyScanHour,
+            dailyMinute: settings.dailyScanMinute,
+            minRescanInterval: minRescanInterval
         ) else {
             return
         }
@@ -302,9 +493,9 @@ final class AutoScanCoordinator {
 
     /// Called by AppModel whenever a manual scan/apply leaves its busy state.
     func noteManualScanFinished() {
-        guard dirtyAfterManual else { return }
-        dirtyAfterManual = false
-        requestScan(trigger: .startup)
+        guard let trigger = pendingTriggerAfterManual else { return }
+        pendingTriggerAfterManual = nil
+        requestScan(trigger: trigger)
     }
 
     private func performScan(trigger: Trigger) {

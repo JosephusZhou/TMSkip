@@ -107,6 +107,8 @@ final class AppModel: ObservableObject {
     private struct SettingsSnapshot: Equatable {
         var autoScanEnabled: Bool
         var scanInterval: ScanInterval
+        var dailyScanHour: Int
+        var dailyScanMinute: Int
         var triggerMode: ScanTriggerMode
         var launchAtLogin: Bool
         var applyPolicy: ApplyPolicy
@@ -117,6 +119,8 @@ final class AppModel: ObservableObject {
         init(_ s: AppSettings) {
             autoScanEnabled = s.autoScanEnabled
             scanInterval = s.scanInterval
+            dailyScanHour = s.dailyScanHour
+            dailyScanMinute = s.dailyScanMinute
             triggerMode = s.triggerMode
             launchAtLogin = s.launchAtLogin
             applyPolicy = s.applyPolicy
@@ -145,8 +149,10 @@ final class AppModel: ObservableObject {
 
         if old.autoScanEnabled != next.autoScanEnabled
             || old.scanInterval != next.scanInterval
+            || old.dailyScanHour != next.dailyScanHour
+            || old.dailyScanMinute != next.dailyScanMinute
             || old.triggerMode != next.triggerMode {
-            autoCoordinator?.reconfigure()
+            autoCoordinator?.reconfigure(reason: .settingsChanged)
         }
         if old.launchAtLogin != next.launchAtLogin {
             syncLoginItem(notifyOnError: true)

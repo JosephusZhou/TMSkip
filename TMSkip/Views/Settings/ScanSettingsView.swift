@@ -40,6 +40,42 @@ struct ScanSettingsView: View {
                         DownwardPicker(selection: intervalBinding, titleFor: { $0.title })
                             .frame(width: 140)
                     }
+                    if app.settings.scanInterval == .daily {
+                        let isFSEventsOnly = app.settings.triggerMode == .fsEventsOnly
+                        VStack(alignment: .leading, spacing: 2) {
+                            pickerRow("每天扫描时间") {
+                                DailyTimePicker(
+                                    hour: app.settings.dailyScanHour,
+                                    minute: app.settings.dailyScanMinute,
+                                    isEnabled: !isFSEventsOnly
+                                ) { hour, minute in
+                                    app.settingsStore.update {
+                                        $0.dailyScanHour = hour
+                                        $0.dailyScanMinute = minute
+                                    }
+                                }
+                                .frame(width: 92, height: 26)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .fill(Color.primary.opacity(isFSEventsOnly ? 0.025 : 0.04))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .stroke(Color.primary.opacity(isFSEventsOnly ? 0.08 : 0.14))
+                                )
+                                .opacity(isFSEventsOnly ? 0.45 : 1.0)
+                                .allowsHitTesting(!isFSEventsOnly)
+                                .disabled(isFSEventsOnly)
+                                .help(isFSEventsOnly ? "当前触发模式为「仅 FSEvents」，定时不生效" : "24 小时制（HH:mm），支持直接输入或上下箭头调整")
+                            }
+                            if isFSEventsOnly {
+                                Text("当前触发模式为「仅 FSEvents」，定时扫描不会运行；切换为包含定时的模式后生效。")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
                     pickerRow("触发模式") {
                         DownwardPicker(selection: triggerBinding, titleFor: { $0.title })
                             .frame(width: 200)
@@ -532,6 +568,258 @@ where Selection.AllCases: RandomAccessCollection {
             let index = sender.indexOfSelectedItem
             guard index >= 0, index < items.count else { return }
             parent.selection = items[index]
+        }
+    }
+}
+
+// MARK: - 24 小时制每日时间输入框（AppKit NSDatePicker + NSStepper 桥接）
+
+/// 拦截 Return / Enter / Esc 以结束编辑并清除选区高亮，其余按键交由系统处理。
+private final class DailyTimeDatePicker: NSDatePicker {
+    override func keyDown(with event: NSEvent) {
+        if event.keyCode == 36 || event.keyCode == 76 || event.keyCode == 53 {
+            window?.makeFirstResponder(nil)
+            return
+        }
+        super.keyDown(with: event)
+    }
+}
+
+/// 禁用态下拦截命中测试，并在点击控件外部或窗口失焦时主动交还 firstResponder，
+/// 确保数字片段的蓝色选中高亮在失焦后立即消失。
+private final class DailyTimeContainerView: NSView {
+    var isInteractionEnabled = true
+    let datePicker = DailyTimeDatePicker()
+    let stepper = NSStepper()
+
+    nonisolated(unsafe) private var mouseDownMonitor: Any?
+    nonisolated(unsafe) private var resignKeyObserver: NSObjectProtocol?
+
+    deinit {
+        if let mouseDownMonitor {
+            NSEvent.removeMonitor(mouseDownMonitor)
+        }
+        if let resignKeyObserver {
+            NotificationCenter.default.removeObserver(resignKeyObserver)
+        }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        isInteractionEnabled ? super.hitTest(point) : nil
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow == nil {
+            resignFocusIfOwned()
+            removeFocusObservers()
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        installFocusObservers()
+    }
+
+    func resignFocusIfOwned() {
+        guard let window, isFocusOwned(by: window) else { return }
+        window.makeFirstResponder(nil)
+    }
+
+    private func isFocusOwned(by window: NSWindow) -> Bool {
+        guard let responder = window.firstResponder as? NSView else { return false }
+        return responder === self || responder.isDescendant(of: self)
+    }
+
+    private func installFocusObservers() {
+        removeFocusObservers()
+        guard let window else { return }
+
+        mouseDownMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] event in
+            guard let self,
+                  let window = self.window,
+                  self.isFocusOwned(by: window) else {
+                return event
+            }
+            if event.window !== window {
+                window.makeFirstResponder(nil)
+                return event
+            }
+            let localPoint = self.convert(event.locationInWindow, from: nil)
+            if !self.bounds.contains(localPoint) {
+                window.makeFirstResponder(nil)
+            }
+            return event
+        }
+
+        resignKeyObserver = NotificationCenter.default.addObserver(
+            forName: NSWindow.didResignKeyNotification,
+            object: window,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.resignFocusIfOwned()
+            }
+        }
+    }
+
+    private func removeFocusObservers() {
+        if let mouseDownMonitor {
+            NSEvent.removeMonitor(mouseDownMonitor)
+            self.mouseDownMonitor = nil
+        }
+        if let resignKeyObserver {
+            NotificationCenter.default.removeObserver(resignKeyObserver)
+            self.resignKeyObserver = nil
+        }
+    }
+}
+
+/// 包装无边框 `NSDatePicker(.textField)` 与 `NSStepper` 组成宽松圆角时间控件，
+/// 锁定 24 小时制 `HH:mm`，保留原生分段键盘输入、左右切换片段及上下箭头步进调整。
+private struct DailyTimePicker: NSViewRepresentable {
+    let hour: Int
+    let minute: Int
+    let isEnabled: Bool
+    let onChange: (Int, Int) -> Void
+
+    private static let hour24Locale = Locale(identifier: "en_GB@hours=h23")
+
+    func makeNSView(context: Context) -> DailyTimeContainerView {
+        let container = DailyTimeContainerView()
+
+        let picker = container.datePicker
+        picker.translatesAutoresizingMaskIntoConstraints = false
+        picker.datePickerStyle = .textField
+        picker.datePickerMode = .single
+        picker.datePickerElements = .hourMinute
+        picker.isBezeled = false
+        picker.drawsBackground = false
+        picker.font = .monospacedDigitSystemFont(ofSize: 13, weight: .regular)
+        picker.alignment = .center
+        picker.locale = Self.hour24Locale
+        var calendar = Calendar.current
+        calendar.locale = Self.hour24Locale
+        picker.calendar = calendar
+        picker.dateValue = dateFor(hour: hour, minute: minute)
+        picker.target = context.coordinator
+        picker.action = #selector(Coordinator.dateChanged(_:))
+
+        let stepper = container.stepper
+        stepper.translatesAutoresizingMaskIntoConstraints = false
+        stepper.controlSize = .small
+        stepper.minValue = -10
+        stepper.maxValue = 10
+        stepper.increment = 1
+        stepper.valueWraps = false
+        stepper.doubleValue = 0
+        stepper.refusesFirstResponder = true
+        stepper.focusRingType = .none
+        stepper.setContentHuggingPriority(.required, for: .horizontal)
+        stepper.target = context.coordinator
+        stepper.action = #selector(Coordinator.stepped(_:))
+
+        container.addSubview(picker)
+        container.addSubview(stepper)
+
+        NSLayoutConstraint.activate([
+            picker.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 8),
+            // NSDatePicker(.textField) 单元格内基线略偏上，下移 1pt 使数字与右侧步进器视觉居中。
+            picker.centerYAnchor.constraint(equalTo: container.centerYAnchor, constant: 1),
+            picker.trailingAnchor.constraint(equalTo: stepper.leadingAnchor, constant: -2),
+
+            stepper.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -4),
+            stepper.centerYAnchor.constraint(equalTo: container.centerYAnchor)
+        ])
+
+        applyEnabledState(to: container)
+        return container
+    }
+
+    func updateNSView(_ nsView: DailyTimeContainerView, context: Context) {
+        context.coordinator.parent = self
+        applyEnabledState(to: nsView)
+
+        let current = Calendar.current.dateComponents([.hour, .minute], from: nsView.datePicker.dateValue)
+        if current.hour != hour || current.minute != minute {
+            nsView.datePicker.dateValue = dateFor(hour: hour, minute: minute)
+        }
+    }
+
+    static func dismantleNSView(_ nsView: DailyTimeContainerView, coordinator: Coordinator) {
+        nsView.resignFocusIfOwned()
+    }
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(self)
+    }
+
+    private func applyEnabledState(to container: DailyTimeContainerView) {
+        container.isInteractionEnabled = isEnabled
+        container.datePicker.isEnabled = isEnabled
+        container.datePicker.cell?.isEnabled = isEnabled
+        container.datePicker.textColor = isEnabled ? .labelColor : .disabledControlTextColor
+        container.stepper.isEnabled = isEnabled
+        container.stepper.cell?.isEnabled = isEnabled
+        if !isEnabled {
+            Task { @MainActor in
+                guard !container.isInteractionEnabled else { return }
+                container.resignFocusIfOwned()
+            }
+        }
+        container.needsDisplay = true
+    }
+
+    private func dateFor(hour: Int, minute: Int) -> Date {
+        AutoScanLogic.dailyTargetDate(
+            onSameDayAs: Date(),
+            hour: hour,
+            minute: minute,
+            calendar: .current
+        )
+    }
+
+    final class Coordinator: NSObject {
+        var parent: DailyTimePicker
+
+        init(_ parent: DailyTimePicker) {
+            self.parent = parent
+        }
+
+        @objc func dateChanged(_ sender: NSDatePicker) {
+            guard parent.isEnabled else { return }
+            let comps = Calendar.current.dateComponents([.hour, .minute], from: sender.dateValue)
+            let newHour = AppSettings.sanitizedDailyHour(comps.hour ?? AppSettings.defaultDailyScanHour)
+            let newMinute = AppSettings.sanitizedDailyMinute(comps.minute ?? AppSettings.defaultDailyScanMinute)
+            guard newHour != parent.hour || newMinute != parent.minute else { return }
+            parent.onChange(newHour, newMinute)
+        }
+
+        @objc func stepped(_ sender: NSStepper) {
+            let delta = sender.doubleValue
+            sender.doubleValue = 0
+            guard parent.isEnabled, delta != 0,
+                  let container = sender.superview as? DailyTimeContainerView else { return }
+            let picker = container.datePicker
+            if picker.window?.firstResponder !== picker {
+                picker.window?.makeFirstResponder(picker)
+            }
+            let keyCode: UInt16 = delta > 0 ? 126 : 125
+            let chars = delta > 0 ? "\u{F700}" : "\u{F701}"
+            if let event = NSEvent.keyEvent(
+                with: .keyDown,
+                location: .zero,
+                modifierFlags: [.numericPad, .function],
+                timestamp: NSDate.timeIntervalSinceReferenceDate,
+                windowNumber: picker.window?.windowNumber ?? 0,
+                context: nil,
+                characters: chars,
+                charactersIgnoringModifiers: chars,
+                isARepeat: false,
+                keyCode: keyCode
+            ) {
+                picker.keyDown(with: event)
+            }
         }
     }
 }
