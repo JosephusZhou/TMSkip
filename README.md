@@ -107,53 +107,17 @@ git clone <repo> && cd TMSkip && open TMSkip.xcodeproj
 `Config/Local.xcconfig.example` 为 `Config/Local.xcconfig` 并填入自己的开发者证书
 （该文件不入库）。Debug 与 Release 使用同一张证书时，两边共享同一份授权。
 
-### 本地发布 GitHub Release（自动打包 + 上传 DMG + 绑定 tag）
+### 自动发布 GitHub Release（基于 tag 推送）
 
-`./Scripts/release-github.sh` 在本机完成「编译 → 分包 → 发布」全流程，不依赖
-GitHub Actions（运行器 macOS SDK 较老，打包出的 UI 与本机最新 SDK 有差异）：
+推送 `v*` tag（如 `git tag v0.6.1 && git push origin v0.6.1`）会触发
+[`.github/workflows/release.yml`](.github/workflows/release.yml)：
 
-1. 一次 universal 编译（x86_64 + arm64），再 lipo 拆分成两个单架构 DMG：
-   `dist/TMSkip-<版本>-arm64.dmg` / `dist/TMSkip-<版本>-x86_64.dmg`
-2. 生成 `dist/SHA256SUMS.txt` 校验和，随 Release 一并上传
-3. 版本号默认读构建产物 Info.plist（也可作为参数传入，如
-   `./Scripts/release-github.sh 0.5.0`，DMG 内版本与 tag 对齐），
-   Release 自动绑定 `v<版本>` tag：
-   - 本地/远端没有该 tag 时，自动在当前 HEAD 创建并 push 到 origin；
-   - tag 已存在则直接绑定，绝不移动已有 tag（仅远端存在时会先 fetch 到本地）
-4. 通过 GitHub API 创建或更新对应 Release，并上传 DMG 与校验和
-   （同一版本重复执行 = 更新 Release + 同名资产先删后传）
+1. 在 `macos-26` 运行器执行一次 universal 编译（`x86_64` + `arm64`）
+2. 按架构 `lipo` 拆分并 ad-hoc 重签，分别制作两个单架构 DMG：
+   `TMSkip-<版本>-arm64.dmg` / `TMSkip-<版本>-x86_64.dmg`（版本号同步写入 `Info.plist`）
+3. 生成 `SHA256SUMS.txt` 校验和，自动创建/更新对应 tag 的 GitHub Release 并上传资产
 
-前置：导出 `GITHUB_TOKEN`（需 `repo` 权限，GitHub → Settings → Developer
-settings → Personal access tokens 生成）；或本机安装并登录 `gh` CLI。
-
-```bash
-export GITHUB_TOKEN=ghp_xxx
-./Scripts/release-github.sh                 # 用工程当前版本（如 0.5.0）构建并发布
-./Scripts/release-github.sh 0.5.0           # 指定版本（构建 + 发布，绑定 v0.5.0）
-./Scripts/release-github.sh --skip-build    # 复用 dist 已有 DMG，只做发布
-./Scripts/release-github.sh --dry-run       # 构建打包，但不 push tag / 不调 API
-DRAFT=1 ./Scripts/release-github.sh         # 以草稿形式创建 Release，确认后再手动发布
-```
-
-签名沿用工程配置（本机配置 `Config/Local.xcconfig` 则用个人证书，否则 ad-hoc）；
-lipo 分包改写了主二进制，脚本自动按同一身份重签。需要覆盖重签身份时（例如匿名分发）：
-
-```bash
-ANON=1 ./Scripts/release-github.sh                  # 强制 ad-hoc 重签（包内不含证书身份）
-IDENTITY="Developer ID Application: xxx" \
-  ./Scripts/release-github.sh                       # 指定身份重签（或 "-" 表示 ad-hoc）
-```
-
-注意：覆盖仅作用于 lipo 分包后的重签，最终 DMG 内 app 以该身份为准；Xcode
-构建阶段仍用工程签名（不影响产物）。Developer ID 重签后若未公证，下载者首次
-打开仍需右键 → 打开。
-
-### `make-dmg.sh` 环境变量（`release-github.sh` 同样生效）
-
-| 变量 | 作用 |
-|------|------|
-| `ANON=1` | 强制 ad-hoc 重签（优先级最高，包内不含证书身份） |
-| `IDENTITY` | 指定重签身份（如 `Developer ID Application: xxx`，或 `-` 表示 ad-hoc） |
+下载源码的用户如需在本地自行编译打包，可继续使用 `./Scripts/make-release.sh`。
 
 ### `make-release.sh` 环境变量
 
@@ -179,10 +143,10 @@ TMSkip/
 ├── Config/
 │   ├── Signing.xcconfig         # 入库默认签名（ad-hoc）+ 末尾 include Local
 │   └── Local.xcconfig.example   # 本机个人签名模板（复制为 Local.xcconfig，已 gitignore）
+├── .github/workflows/
+│   └── release.yml              # 推送 v* tag 自动构建 arm64/x86_64 DMG 并发布 Release
 ├── Scripts/
-│   ├── make-release.sh          # 打包发布（自动检测 Developer ID 并公证）
-│   ├── make-dmg.sh              # universal 构建 + 按架构 lipo 分包 DMG（脚本复用）
-│   ├── release-github.sh        # 本地构建 DMG + 绑定 tag + GitHub API 发布 Release
+│   ├── make-release.sh          # 本地源码编译打包（自动检测 Developer ID 并公证）
 │   └── dev-run.sh               # 开发循环：构建 + 重启
 ├── design/icons/                # 图标设计源文件（SVG/PNG）存档：仅参考，不参与构建，代码/配置不得引用
 └── TMSkipTests/                 # 单元测试（7 个测试类）

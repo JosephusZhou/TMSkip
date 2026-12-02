@@ -1,0 +1,104 @@
+name: Build and Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Get version
+        id: version
+        run: |
+          VERSION=${GITHUB_REF#refs/tags/v}
+          VERSION=${VERSION#v}
+          echo "VERSION=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Build universal app
+        run: |
+          xcodebuild -project TMSkip.xcodeproj -scheme TMSkip -configuration Release \
+            -destination 'platform=macOS' \
+            ARCHS="x86_64 arm64" ONLY_ACTIVE_ARCH=NO \
+            -derivedDataPath build \
+            build
+      - name: Package DMGs
+        run: |
+          BUILT_APP="build/Build/Products/Release/TMSkip.app"
+          VERSION="${{ steps.version.outputs.VERSION }}"
+          for ARCH in arm64 x86_64; do
+            STAGE="dmg-$ARCH"
+            APP="$STAGE/TMSkip.app"
+            set +e
+            (
+              set -euo pipefail
+              rm -rf "$STAGE"
+              mkdir -p "$STAGE"
+              ditto "$BUILT_APP" "$APP"
+              lipo -extract "$ARCH" "$BUILT_APP/Contents/MacOS/TMSkip" -output "$APP/Contents/MacOS/TMSkip"
+              file "$APP/Contents/MacOS/TMSkip"
+              if [ -n "$VERSION" ]; then
+                /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" "$APP/Contents/Info.plist"
+                /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $VERSION" "$APP/Contents/Info.plist"
+              fi
+              codesign --force --options runtime --entitlements TMSkip/TMSkip.entitlements --sign - "$APP"
+              codesign --verify --deep --strict "$APP"
+              ln -s /Applications "$STAGE/Applications"
+              hdiutil create -volname "TMSkip $VERSION" -srcfolder "$STAGE" -ov -format UDZO -fs HFS+ "TMSkip-$VERSION-$ARCH.dmg"
+              hdiutil verify "TMSkip-$VERSION-$ARCH.dmg" >/dev/null
+            )
+            rc=$?
+            set -e
+            rm -rf "$STAGE"
+            if [ "$rc" -ne 0 ]; then
+              echo "::warning::Failed to package TMSkip-$VERSION-$ARCH.dmg (exit $rc)"
+            fi
+          done
+      - name: Verify DMGs
+        run: |
+          if ! ls TMSkip-*.dmg >/dev/null 2>&1; then
+            echo "Both DMG builds failed"
+            exit 1
+          fi
+          ls -lh TMSkip-*.dmg
+      - name: Generate SHA256 checksums
+        run: |
+          shasum -a 256 TMSkip-*.dmg > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: TMSkip-dmg
+          path: |
+            TMSkip-*.dmg
+            SHA256SUMS.txt
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: TMSkip-dmg
+      - name: Create release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            TMSkip-*.dmg
+            SHA256SUMS.txt
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
